@@ -1,0 +1,10 @@
+[Unit]
+Description=Sjekk NTNU-tunnelen hvert minutt (sender bare når det har vært stille)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+#!/bin/bash
+# PoC-varsling: kjøres av systemd (OnFailure) når ntnu-vpn.service har gitt opp,
+# dvs. typisk når cookien/sesjonen har gått ut. Fyrer én gang per nedetid.
+# Telegram er AV til TELEGRAM_ENABLED=1 i /etc/ntnu-vpn/notify.env.
+
+# shellcheck disable=SC1091
+[ -f /etc/ntnu-vpn/notify.env ] && source /etc/ntnu-vpn/notify.env
+
+MSG="NTNU VPN-gateway ($(hostname)) er nede - cookie utløpt? Kjør 'ntnu-gw send' på laptopen."
+logger -t ntnu-vpn-notify "$MSG"
+
+if [ "${TELEGRAM_ENABLED:-0}" = "1" ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+  curl -fsS -m 10 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$MSG" >/dev/null \
+    || logger -t ntnu-vpn-notify "Telegram-varsel feilet"
+fi

@@ -1,0 +1,18 @@
+# Kopieres til ~/.config/ntnu-gw/config (install-laptop.sh gjør det). Leses av ntnu-gw.
+
+# ssh-host for gatewayen. Må gi root-tilgang med nøkkel uten passfrase, f.eks. i ~/.ssh/config:
+#   Host ntnu-vpn-gw
+#       HostName 192.168.1.50
+#       User root
+#       IdentityFile ~/.ssh/id_ntnu-vpn-gw
+NTNU_GW_SSH=ntnu-vpn-gw
+
+# Gatewayens IP. Brukes av 'ntnu-gw test' for å sjekke at ruteren sender NTNU-trafikk dit.
+NTNU_GW_IP=
+
+# Fylles inn på forhånd når 'ntnu-gw send' spør om e-post.
+NTNU_USER=
+
+# Sjelden nødvendig å endre:
+# NTNU_VPN_SERVER=vpn.ntnu.no
+# ACVER=4.7.00136

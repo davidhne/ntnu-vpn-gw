@@ -1,0 +1,51 @@
+#!/bin/bash
+# vpnc-script-wrapper for NTNU VPN-gatewayen.
+# openconnect kaller dette scriptet ved connect/disconnect/reconnect.
+# Vi kaster split-rutene NTNU pusher og bruker VÅR whitelist i stedet,
+# og lar /etc/resolv.conf + default route i LXC-en være i fred.
+
+WL=/etc/ntnu-vpn/whitelist
+INFO=/run/ntnu-vpn.info
+
+if [ "$reason" = "connect" ]; then
+  # Lagre det NTNU faktisk pusher (nyttig for å justere whitelisten)
+  {
+    echo "Tilkoblet: $(date '+%F %T')"
+    echo "Gateway:   $VPNGATEWAY"
+    echo "Tunnel-IP: $INTERNAL_IP4_ADDRESS"
+    echo "NTNU-DNS:  $INTERNAL_IP4_DNS"
+    echo "Domene:    $CISCO_DEF_DOMAIN"
+    echo "Idle-timeout: ${IDLE_TIMEOUT:-ukjent}"   # sekunder; leses av ntnu-vpn-keepalive
+    echo "Split-ruter fra NTNU (${CISCO_SPLIT_INC:-0} stk, 0 = full tunnel):"
+    for ((i = 0; i < ${CISCO_SPLIT_INC:-0}; i++)); do
+      a="CISCO_SPLIT_INC_${i}_ADDR"; l="CISCO_SPLIT_INC_${i}_MASKLEN"
+      echo "  ${!a}/${!l}"
+    done
+  } > "$INFO"
+fi
+
+# Fjern alt NTNU pusher av split/DNS/IPv6
+for v in $(compgen -e | grep -E '^CISCO_(SPLIT|IPV6_SPLIT)_'); do unset "$v"; done
+unset INTERNAL_IP4_DNS INTERNAL_IP6_DNS CISCO_DEF_DOMAIN CISCO_SPLIT_DNS
+unset INTERNAL_IP6_ADDRESS INTERNAL_IP6_NETMASK
+
+# Bygg split-include fra whitelisten
+n=0
+while read -r cidr _; do
+  [[ -z "$cidr" || "$cidr" == \#* ]] && continue
+  addr=${cidr%/*}; len=${cidr#*/}
+  [[ "$cidr" == */* ]] || len=32
+  m=$(( (0xffffffff << (32 - len)) & 0xffffffff ))
+  export "CISCO_SPLIT_INC_${n}_ADDR=$addr"
+  export "CISCO_SPLIT_INC_${n}_MASK=$((m>>24&255)).$((m>>16&255)).$((m>>8&255)).$((m&255))"
+  export "CISCO_SPLIT_INC_${n}_MASKLEN=$len"
+  n=$((n + 1))
+done < "$WL"
+
+if [ "$n" -eq 0 ]; then
+  echo "ntnu-vpn-split: tom whitelist ($WL) - nekter full tunnel" >&2
+  exit 1
+fi
+export CISCO_SPLIT_INC=$n
+
+exec /usr/share/vpnc-scripts/vpnc-script "$@"

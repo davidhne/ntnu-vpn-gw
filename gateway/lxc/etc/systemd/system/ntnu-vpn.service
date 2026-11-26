@@ -1,0 +1,21 @@
+[Unit]
+Description=NTNU VPN-gateway (openconnect, split via whitelist)
+Wants=network-online.target
+After=network-online.target nftables.service
+ConditionPathExists=/etc/ntnu-vpn/cookie.env
+# Etter 3 mislykte starter på 10 min gir vi opp (cookie død) -> varsel én gang
+StartLimitIntervalSec=600
+StartLimitBurst=3
+OnFailure=ntnu-vpn-notify.service
+
+[Service]
+Type=simple
+# sysctl.d kan feile delvis i unprivileged LXC -> sikre forwarding her også
+ExecStartPre=/usr/sbin/sysctl -qw net.ipv4.ip_forward=1
+ExecStart=/usr/local/sbin/ntnu-vpn-run
+Restart=on-failure
+RestartSec=20
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

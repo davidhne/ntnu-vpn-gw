@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Styr NTNU VPN-gatewayen fra laptopen.
+#   ntnu-gw send     spør om e-post/passord, logger inn (SSO, MFA) og sender ny cookie til LXC-en
+#   ntnu-gw status   er tunnelen oppe? + hva NTNU pusher
+#   ntnu-gw logs     siste linjer fra openconnect
+#   ntnu-gw test     rute via gatewayen + HTTP mot git.ntnu.no/it2810/llm + tellere
+#   ntnu-gw stop     koble ned (cookien ligger igjen; 'send' for å starte igjen)
+# Oppsett: ~/.config/ntnu-gw/config (se config.example i repoet). Installeres av install-laptop.sh.
+set -euo pipefail
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/ntnu-gw/config"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && source "$CONF"
+
+GW="${NTNU_VPN_SERVER:-vpn.ntnu.no}"
+LXC="${NTNU_GW_SSH:-ntnu-vpn-gw}"     # ssh-host for gatewayen (root, nøkkel uten passfrase)
+GW_IP="${NTNU_GW_IP:-}"               # gatewayens IP, brukes av 'test' for å sjekke ruten
+OCPY="${OCPY:-$HOME/.local/share/openconnect-sso/venv/bin/python3}"   # venv med openconnect-sso
+HERE="$(dirname "$(realpath "$0")")"
+ACVER="${ACVER:-4.7.00136}"   # standard i openconnect-sso
+
+remote() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$LXC" "$@"; }
+
+case "${1:-status}" in
+  send)
+    # NTNU bruker SSO (SAML, Microsoft) med bare innebygd innloggingsvindu siden nov. 2026,
+    # og det kan ikke vanlig openconnect. ntnu-sso-auth kjører innloggingen i en skjult
+    # nettleser (openconnect-sso sin motor) og gir ut HOST/COOKIE/FINGERPRINT.
+    # E-post og passord går via pipe (printf er innebygd i bash, så ingenting havner i
+    # prosesslisten) og lagres ingen steder. LXC-en må koble til med samme ACVER.
+    [ -x "$OCPY" ] || { echo "Mangler $OCPY - kjør install-laptop.sh (se README)" >&2; exit 1; }
+    read -rp "NTNU-e-post: " -e -i "${NTNU_USER:-}" user
+    read -rsp "Passord: " pw; echo
+    echo "Logger inn mot $GW ..."
+    auth=$(printf '%s\n%s\n' "$user" "$pw" |
+             ACVER="$ACVER" "$OCPY" -I "$HERE/ntnu-sso-auth" "$GW" \
+               2> >(grep --line-buffered -vE 'zygote|chromium|createPlatform|QRhi|RHI|Vulkan|GBM|GPUInfo|Connection terminated' >&2) |
+             grep -E '^(HOST|COOKIE|FINGERPRINT)=' || true)
+    unset pw
+    auth+=$'\n'"ACVER=$ACVER"
+    grep -q '^COOKIE=' <<<"$auth" || { echo "Fikk ingen cookie fra NTNU" >&2; exit 1; }
+    remote 'umask 077; cat > /etc/ntnu-vpn/cookie.env &&
+            systemctl reset-failed ntnu-vpn 2>/dev/null; systemctl restart ntnu-vpn' <<<"$auth"
+    unset auth
+    echo "Cookie sendt, venter på tunnel ..."
+    for _ in $(seq 1 20); do
+      if remote 'ip link show tun0 >/dev/null 2>&1 && test -s /run/ntnu-vpn.info'; then
+        echo "Tunnel oppe:"; remote cat /run/ntnu-vpn.info; exit 0
+      fi
+      sleep 1
+    done
+    echo "Tunnelen kom ikke opp - sjekk 'ntnu-gw logs'" >&2; exit 1
+    ;;
+  status)
+    st=$(remote 'systemctl is-active ntnu-vpn' || true)
+    if [ "$st" = active ] && remote 'ip link show tun0 >/dev/null 2>&1'; then
+      echo -e "NTNU-gateway: \e[32mON\e[0m"; remote 'cat /run/ntnu-vpn.info 2>/dev/null' || true
+    else
+      echo -e "NTNU-gateway: \e[31mOFF\e[0m ($st) - kjør 'ntnu-gw send'"
+    fi
+    ;;
+  logs)
+    remote 'journalctl -u ntnu-vpn -u ntnu-vpn-notify -n 40 --no-pager'
+    ;;
+  test)
+    echo "== Fra laptopen (ruter -> gateway):"
+    hops=$(traceroute -n -m 3 -w 1 -q 1 129.241.100.10 2>/dev/null | awk 'NR>1{print $2}' | xargs)
+    if [ -z "$GW_IP" ]; then
+      echo "  første hopp: ${hops:-?} (sett NTNU_GW_IP i $CONF for automatisk sjekk)"
+    elif [[ " $hops " == *" $GW_IP "* ]]; then
+      echo "  rute OK via $GW_IP ($hops)"
+    else
+      echo "  rute IKKE via gatewayen ($hops) - på hjemmenettet?"
+    fi
+    for u in https://git.ntnu.no http://it2810-13.idi.ntnu.no/ https://llm.hpc.ntnu.no; do
+      curl -s -o /dev/null -m 8 -w "  %{http_code}  $u\n" "$u" || true
+    done
+    echo "== I gatewayen:"
+    remote 'echo -n "  tun0: "; ip -br a show tun0 2>/dev/null || echo "NEDE (fallback til vanlig internett)";
+            nft list chain inet ntnu_gw forward | grep -oE "packets [0-9]+ .*comment \"[^\"]+\"" | sed "s/^/  /"'
+    ;;
+  stop)
+    remote 'systemctl stop ntnu-vpn' && echo "NTNU-gateway stoppet"
+    ;;
+  *)
+    sed -n '2,7p' "$(realpath "$0")"; exit 1
+    ;;
+esac

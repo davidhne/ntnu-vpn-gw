@@ -1,0 +1,6 @@
+[Unit]
+Description=Varsle at NTNU VPN-gatewayen er nede (PoC)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ntnu-vpn-notify

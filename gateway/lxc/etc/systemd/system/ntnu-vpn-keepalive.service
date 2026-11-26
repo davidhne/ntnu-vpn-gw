@@ -1,0 +1,6 @@
+[Unit]
+Description=Trafikk gjennom NTNU-tunnelen ved behov, så ASA-en ikke gir Idle Timeout
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ntnu-vpn-keepalive

@@ -1,0 +1,4 @@
+# Nett som skal gjennom NTNU-VPN. Én CIDR per linje.
+# Må matche nettene ruteren sender hit (policy-routing), ellers kommer trafikken aldri hit.
+# Etter endring: systemctl restart ntnu-vpn  (cookien gjenbrukes)
+129.241.0.0/16   # NTNU (innsida, vpn, hpc/IDUN, llm.hpc.ntnu.no ...)

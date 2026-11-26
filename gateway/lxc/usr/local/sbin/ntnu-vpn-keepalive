@@ -1,0 +1,34 @@
+#!/bin/bash
+# Holder NTNU-sesjonen i live. ASA-en kaster sesjonen etter en stund uten trafikk
+# ("Idle Timeout"), og da er cookien brukt opp og må fornyes med MFA.
+# DPD/keepalive fra openconnect teller ikke, det må gå ekte trafikk gjennom tunnelen.
+#
+# Kjøres hvert minutt av ntnu-vpn-keepalive.timer, men sender bare noe når det trengs:
+#  - Har det gått egen trafikk ut tun0 siden sist (tx-telleren har økt), gjøres ingenting.
+#  - Ellers sendes én HTTPS-forespørsel når det har vært stille i 1/3 av idle-timeouten
+#    NTNU oppgir (IDLE_TIMEOUT, lagret av ntnu-vpn-split ved connect).
+#    Ukjent timeout -> 120 s, siden tunnelen 13.11 døde ca. 4 min etter at laptopen sovnet.
+set -u
+
+INFO=/run/ntnu-vpn.info
+STATE=/run/ntnu-vpn-keepalive.state   # "<tx_bytes> <epoch for siste trafikk>"
+TARGET=https://git.ntnu.no/
+
+ip link show tun0 >/dev/null 2>&1 || exit 0
+
+idle=$(awk -F': *' '/^Idle-timeout/{print $2+0}' "$INFO" 2>/dev/null)
+[[ "${idle:-0}" -gt 0 ]] && every=$(( idle / 3 )) || every=120
+(( every < 60 )) && every=60
+
+now=$(date +%s)
+tx=$(cat /sys/class/net/tun0/statistics/tx_bytes)
+read -r last_tx last_t < "$STATE" 2>/dev/null || { last_tx=-1; last_t=0; }
+
+if [[ "$tx" != "$last_tx" ]]; then
+  echo "$tx $now" > "$STATE"; exit 0          # trafikk siden sist, ingen grunn til å sende
+fi
+
+if (( now - last_t >= every )); then
+  curl -s -o /dev/null -I -m 10 --interface tun0 "$TARGET" || true
+  echo "$(cat /sys/class/net/tun0/statistics/tx_bytes) $now" > "$STATE"
+fi

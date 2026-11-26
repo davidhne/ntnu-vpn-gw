@@ -1,0 +1,292 @@
+"""SSO-innlogging mot NTNU-VPN uten synlig vindu. Kalles av `ntnu-gw send`.
+
+Leser e-post og passord fra stdin (to linjer), kjører Microsoft-innloggingen i en
+skjult nettleser (motoren fra openconnect-sso) og skriver HOST/COOKIE/FINGERPRINT til
+stdout. Alt annet går til stderr: hva Microsoft-siden viser, MFA-tallet du skal godkjenne,
+og eventuelle feil. Engangskode fra Authenticator-appen spørres om i terminalen.
+
+Ingenting lagres: ikke keyring, ikke config, ikke cookies (Qt6 sin standardprofil er
+off-the-record).
+
+Kjøres med venv-pythonen:  ~/.local/share/openconnect-sso/venv/bin/python3 -I ntnu-sso-auth [server]
+Miljø: ACVER (AnyConnect-versjon, standard 4.7.00136), NTNU_SSO_SHOW=1 viser vinduet (feilsøking).
+"""
+import asyncio
+import json
+import logging
+import multiprocessing
+import os
+import shlex
+import sys
+import time
+import warnings
+
+warnings.filterwarnings("ignore", message=".*pkg_resources.*")
+
+import structlog  # noqa: E402
+
+# openconnect-sso logger via structlog. Standard er stdout, og stdout skal bare inneholde cookien.
+structlog.configure(
+    logger_factory=structlog.PrintLoggerFactory(sys.stderr),
+    wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
+)
+
+from PyQt6.QtCore import QTimer  # noqa: E402
+from PyQt6.QtWebEngineCore import QWebEngineScript  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from openconnect_sso import config  # noqa: E402
+from openconnect_sso.authenticator import Authenticator  # noqa: E402
+from openconnect_sso.browser import Terminated  # noqa: E402
+from openconnect_sso.browser import webengine_process as wp  # noqa: E402
+
+TIMEOUT = 180  # sekunder før vi gir opp
+
+
+def say(msg):
+    print(f"  {msg}", file=sys.stderr, flush=True)
+
+
+class Cred:
+    """Bare i minnet. repr skjuler passordet, siden openconnect-sso logger dette objektet."""
+
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+        self.totp = ""  # engangskode spørres om i terminalen ved behov, se Reporter
+
+    def __repr__(self):
+        return f"Cred(username={self.username!r})"
+
+
+# Leser det Microsoft-siden viser. Kjøres i nettleseren hvert sekund.
+STATUS_JS = r"""
+(() => {
+  const vis = e => e && e.offsetParent !== null;
+  const txt = s => { for (const q of s.split('|')) { const e = document.querySelector(q);
+                     if (vis(e) && e.innerText.trim()) return e.innerText.trim(); } return ''; };
+  const links = [...document.querySelectorAll('a, button, [role=button], [role=link], input[type=submit]')]
+    .filter(vis).map(e => (e.innerText || e.value || '').trim()).filter(Boolean).slice(0, 12);
+  return JSON.stringify({
+    host: location.host,
+    title: txt('#idDiv_SAOTCAS_Title|#idDiv_SAOTCC_Title|[role=heading]|#loginHeader|.text-title|h1'),
+    desc: txt('#idDiv_SAOTCAS_Description|#idDiv_SAOTCC_Description|.text-body'),
+    sign: txt('#idRichContext_DisplaySign'),
+    err: txt('#passwordError|#usernameError|#idSpan_SAOTCC_Error_OTC|#service_exception_message|.alert-error'),
+    otc: vis(document.querySelector('#idTxtBx_SAOTCC_OTC')),
+    links: links,
+    pw: vis(document.querySelector('input[name=passwd]')),
+    proofs: [...document.querySelectorAll('div[data-value]')].filter(vis).map(e => e.dataset.value),
+    pick: [...document.querySelectorAll('[role=button], [role=listitem], .table, button, a')]
+            .some(e => vis(e) && /password|passord/i.test(e.innerText || '')),
+  });
+})()
+"""
+
+
+# Klikk «Use your password» i valglisten over innloggingsmåter.
+PICK_PASSWORD_JS = r"""
+(() => {
+  const els = [...document.querySelectorAll('[role=button], [role=listitem], .table, button, a')]
+    .filter(e => e.offsetParent !== null && /password|passord/i.test(e.innerText || ''));
+  els.sort((a, b) => a.innerText.length - b.innerText.length);  // minste treff = selve valget
+  if (els[0]) els[0].click();
+})()
+"""
+
+
+class Reporter:
+    def __init__(self, view):
+        self.view = view
+        self.last = None
+        self.since = time.monotonic()
+        self.start = time.monotonic()
+        self.dumped = False
+        self.otc_tries = 0
+        self.otc_at = 0.0
+        self.said = None
+        self.picked = False
+        self.proof_picks = 0
+        self.proof_at = 0.0
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(1000)
+
+    def poll(self):
+        if time.monotonic() - self.start > TIMEOUT:
+            say(f"Ga opp etter {TIMEOUT} s.")
+            QApplication.quit()
+            return
+        self.view.page().runJavaScript(STATUS_JS, 0, self.on_status)
+
+    def on_status(self, raw):
+        if not raw:
+            return
+        s = json.loads(raw)
+        if DRYRUN and s["pw"]:
+            say("TØRRKJØRING: passordfeltet er nådd, stopper.")
+            QApplication.quit()
+            return
+        if s["otc"]:
+            self.handle_otc(s)
+            return
+        key = (s["host"], s["title"], s["sign"], s["err"], s["otc"])
+        if key != self.last:
+            self.last, self.since, self.dumped = key, time.monotonic(), False
+            line = f"Microsoft: {s['title']}" + (f" - {s['desc']}" if s["desc"] else "")
+            if s["host"].endswith("microsoftonline.com") and s["title"] and line != self.said:
+                self.said = line
+                say(line)
+            if s["sign"]:
+                print(f"\n      ┌────────────────────────────┐\n"
+                      f"      │  Tall i Authenticator: \033[1m{s['sign']:>3}\033[0m │\n"
+                      f"      └────────────────────────────┘\n", file=sys.stderr, flush=True)
+                if sys.stderr.isatty():
+                    print("\a", end="", file=sys.stderr, flush=True)
+            if s["err"]:
+                say(f"FEIL: {s['err']}")
+                QApplication.quit()
+                return
+        if s["proofs"] and time.monotonic() - self.proof_at > 5:
+            # Tilbake på valglisten = forespørselen gikk ut på tid / ble avvist. Maks 3 runder.
+            if self.proof_picks >= 3:
+                say("Ga opp etter 3 MFA-forsøk.")
+                QApplication.quit()
+                return
+            if self.proof_picks:
+                say("Forespørselen ble ikke godkjent i tide, sender en ny ...")
+            # Foretrekk varsel med tall (PhoneAppNotification), ellers kode (PhoneAppOTP)
+            for want in ("PhoneAppNotification", "PhoneAppOTP"):
+                if want in s["proofs"]:
+                    self.proof_picks += 1
+                    self.proof_at = time.monotonic()
+                    say("Velger " + ("godkjenning i appen" if want == "PhoneAppNotification" else "engangskode"))
+                    self.view.page().runJavaScript(
+                        f"document.querySelector('div[data-value={want}]').click()", 0)
+                    break
+            else:
+                say(f"Ukjente MFA-valg: {s['proofs']}")
+        if s["pick"] and not self.picked:
+            self.picked = True
+            self.view.page().runJavaScript(PICK_PASSWORD_JS, 0)
+        if not self.dumped and time.monotonic() - self.since > 20:
+            self.dumped = True
+            say(f"Står fast på {s['host']} - '{s['title']}'. Synlige valg: {s['links']}")
+            dump = os.environ.get("NTNU_SSO_DUMP")
+            if dump:  # feilsøking: lagre hele siden
+                def write(html, path=dump):
+                    with open(path, "w") as f:
+                        f.write(html or "")
+                    say(f"Siden lagret i {path}")
+                self.view.page().toHtml(write)
+
+    def handle_otc(self, s):
+        """Engangskode fra Authenticator. Ny sjanse ved feil kode, maks 3 forsøk."""
+        if self.otc_tries == 0:
+            say(f"Microsoft: {s['title']}" + (f" - {s['desc']}" if s["desc"] else ""))
+        elif not (s["err"] and time.monotonic() - self.otc_at > 3):
+            return  # venter på svar fra Microsoft
+        else:
+            say(f"FEIL: {s['err']}")
+            if self.otc_tries >= 3:
+                QApplication.quit()
+                return
+        code = "".join(self.ask_tty("Engangskode fra Authenticator: ").split())
+        self.otc_tries += 1
+        self.otc_at = time.monotonic()
+        js = ("(() => { const e = document.querySelector('#idTxtBx_SAOTCC_OTC');"
+              f" e.focus(); e.value = {json.dumps(code)};"
+              " for (const t of ['input', 'change', 'keyup']) e.dispatchEvent(new Event(t, {bubbles: true}));"
+              " document.querySelector('#idSubmit_SAOTCC_Continue').click(); })()")
+        self.view.page().runJavaScript(js, 0)
+        self.since = time.monotonic()
+
+    @staticmethod
+    def ask_tty(prompt):
+        # Egen lese- og skrivestrøm: tekstmodus "r+" krever en søkbar fil, og det er ikke en tty
+        with open("/dev/tty", "w") as out, open("/dev/tty") as inp:
+            out.write(prompt)
+            out.flush()
+            return inp.readline().strip()
+
+
+DRYRUN = bool(os.environ.get("NTNU_SSO_DRYRUN"))  # stopp ved passordfeltet, send aldri passord
+_orig_get_selectors = wp.get_selectors
+
+
+def _get_selectors(rules, credentials):
+    # Kodesiden styrer vi selv (handle_otc). Ellers klikker autofyllet «Verify» med tomt felt.
+    rules = [config.AutoFillRule(selector="#idTxtBx_SAOTCC_OTC", action="stop")] + [
+        r for r in rules
+        if r.fill != "totp" and "PhoneAppOTP" not in r.selector
+        and not (DRYRUN and r.fill == "password")
+    ]
+    return _orig_get_selectors(rules, credentials)
+
+
+wp.get_selectors = _get_selectors
+
+_orig_authenticate_at = wp.WebBrowser.authenticate_at
+
+
+# Kontoen har passkeys registrert, så Microsoft går rett til passkey (FIDO). Det kan ikke
+# den skjulte nettleseren. Vi later som nettleseren ikke støtter WebAuthn, og avviser
+# ev. forsøk som om brukeren trykket Avbryt. Da tilbyr Microsoft passord i stedet.
+NO_PASSKEY_JS = r"""
+try { Object.defineProperty(window, 'PublicKeyCredential', {value: undefined, configurable: false}); } catch (e) {}
+if (navigator.credentials) {
+  const no = () => Promise.reject(new DOMException('Avbrutt', 'NotAllowedError'));
+  try { navigator.credentials.get = no; navigator.credentials.create = no; } catch (e) {}
+}
+"""
+
+
+def _authenticate_at(self, url, credentials):
+    self._reporter = Reporter(self)
+    script = QWebEngineScript()
+    script.setName("ntnu-no-passkey")
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    script.setRunsOnSubFrames(True)
+    script.setSourceCode(NO_PASSKEY_JS)
+    self.page().scripts().insert(script)
+    return _orig_authenticate_at(self, url, credentials)
+
+
+wp.WebBrowser.authenticate_at = _authenticate_at
+
+
+def main():
+    # fork: nettleserprosessen arver patchene over (3.14 bruker ellers forkserver)
+    multiprocessing.set_start_method("fork")
+    lines = sys.stdin.read().split("\n")
+    if len(lines) < 2 or not lines[0].strip() or not lines[1]:
+        say("Trenger e-post og passord på stdin (to linjer).")
+        return 2
+    cred = Cred(lines[0].strip(), lines[1])
+    del lines
+
+    host = config.HostProfile(sys.argv[1] if len(sys.argv) > 1 else "vpn.ntnu.no", "", "")
+    mode = config.DisplayMode.SHOWN if os.environ.get("NTNU_SSO_SHOW") else config.DisplayMode.HIDDEN
+    version = os.environ.get("ACVER", "4.7.00136")
+
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    try:
+        resp = asyncio.get_event_loop().run_until_complete(
+            Authenticator(host, None, cred, version).authenticate(mode)
+        )
+    except (Terminated, KeyError):
+        say("Innloggingen ble ikke fullført.")
+        return 1
+    except Exception as e:  # noqa: BLE001
+        say(f"Innloggingen feilet: {type(e).__name__}: {e}")
+        return 1
+
+    print(f"HOST={shlex.quote(host.vpn_url)}")
+    print(f"COOKIE={shlex.quote(resp.session_token)}")
+    print(f"FINGERPRINT={shlex.quote(resp.server_cert_hash)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

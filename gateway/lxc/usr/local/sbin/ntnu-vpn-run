@@ -1,0 +1,26 @@
+#!/bin/bash
+# Startes av ntnu-vpn.service. Leser cookie sendt fra laptopen (ntnu-gw send)
+# og kjører openconnect i forgrunnen. Openconnect reconnecter selv ved nettbrudd
+# så lenge cookien/sesjonen er gyldig; når den er død avslutter den med feil.
+set -euo pipefail
+
+CONF=/etc/ntnu-vpn
+# shellcheck disable=SC1091
+source "$CONF/cookie.env"   # COOKIE, HOST, FINGERPRINT, ACVER (fra ntnu-gw send / openconnect-sso)
+
+: "${COOKIE:?mangler COOKIE i $CONF/cookie.env}"
+
+# NTNU sin ASA feiler med TLS 1.3 -> tving TLS 1.2 (samme triks som på laptopen)
+export GNUTLS_SYSTEM_PRIORITY_FILE="$CONF/gnutls-tls12.config"
+
+exec openconnect \
+  --protocol=anyconnect \
+  --useragent="AnyConnect Linux${ACVER:+_64 $ACVER}" \
+  ${ACVER:+--version-string="$ACVER"} \
+  --cookie-on-stdin \
+  --servercert="$FINGERPRINT" \
+  --interface=tun0 \
+  --script=/usr/local/sbin/ntnu-vpn-split \
+  --reconnect-timeout=3600 \
+  --non-inter \
+  "${HOST:-vpn.ntnu.no}" <<< "$COOKIE"

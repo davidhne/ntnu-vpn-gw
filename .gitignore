@@ -1,0 +1,10 @@
+# Private notater om mitt eget oppsett
+NOTATER.md
+.obsidian/
+
+# Hemmeligheter skal aldri inn (ligger bare på gatewayen)
+cookie.env
+notify.env
+
+__pycache__/
+*.pyc
