@@ -19,8 +19,8 @@ klient ──> ruter ──[dst 129.241.0.0/16]──> gateway ──tun0 (NAT)�
 | Del | Krav |
 |---|---|
 | **Gateway** | Debian 12/13, f.eks. en Proxmox-LXC (256 MB RAM holder) med `/dev/net/tun`. Root-ssh med nøkkel. |
-| **Ruter** | Policy-based routing, eller statisk rute per klient. Se [docs/ruter.md](docs/ruter.md). |
-| **Laptop** | Linux med Python 3.10+, `ssh`, `traceroute`, `curl`. Brukes bare til å logge inn. Testet på Fedora 44 (Python 3.14). |
+| **Ruter** | Policy-based routing, eller statisk rute per klient. Se [docs/ruter.md](docs/ruter.md). Hvis egen ruter ikke har mulighet, vurder virtualisering. |
+| **Laptop** | Linux med Python 3.10+ (evt. WSL for Windows), `ssh`, `traceroute`, `curl`. Brukes bare til å logge inn. Testet på Fedora 44 (Python 3.14). |
 
 ## Oppsett
 
@@ -66,14 +66,14 @@ Se [docs/ruter.md](docs/ruter.md). Eksempel for EdgeRouter, og alternativer for 
 
 ```
 $ ntnu-gw send
-NTNU-e-post: brukernavn@stud.ntnu.no
+NTNU-e-post: <brukernavn>@<stud.ntnu.no>
 Passord:
 Logger inn mot vpn.ntnu.no ...
   Microsoft: Sign in
   Microsoft: Verify your identity
   Velger godkjenning i appen
       ┌────────────────────────────┐
-      │  Tall i Authenticator:  42 │
+      │  Tall i Authenticator:  XX │
       └────────────────────────────┘
 Cookie sendt, venter på tunnel ...
 Tunnel oppe:
